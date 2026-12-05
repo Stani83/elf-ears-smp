@@ -29,7 +29,7 @@
 
 namespace
 {
-	constexpr int kVersion = 1;
+	constexpr int kVersion = 2;
 	constexpr float kPi = 3.14159265f;
 	constexpr float kDeg = kPi / 180.0f;
 
@@ -82,12 +82,12 @@ namespace
 		std::vector<RE::NiPointer<RE::NiAVObject>> nodes[2];
 		int hingeCount = -1;
 		bool searched = false;
-		bool loggedSearch = false;
 		bool dirty = true;   // nodes need a final write (reset to rest)
 	};
 
 	std::mutex g_lock;
 	std::unordered_map<RE::FormID, State> g_states;
+	std::unordered_map<RE::FormID, int> g_lastCount;   // for logging, guarded by g_lock
 	std::atomic<bool> g_any{ false };
 	std::mt19937 g_rng{ 0xEE5u };
 
@@ -120,12 +120,15 @@ namespace
 		Collect(a_st.root, a_st, 0);
 		a_st.hingeCount = static_cast<int>(a_st.nodes[0].size() + a_st.nodes[1].size());
 		a_st.searched = true;
-		if (!a_st.loggedSearch) {
-			a_st.loggedSearch = true;
-			SKSE::log::info("{:08X} {}: {} hinge node(s)", a_actor->GetFormID(), a_actor->GetDisplayFullName(), a_st.hingeCount);
-			for (int e = 0; e < 2; ++e)
-				for (auto& n : a_st.nodes[e])
-					SKSE::log::info("  '{}' parent '{}'", n->name.c_str(), n->parent ? n->parent->name.c_str() : "<none>");
+		// log only when the count changes (FSMP adds a renamed copy of the ear bones each time the head is re-attached)
+		auto& last = g_lastCount[a_actor->GetFormID()];
+		if (last != a_st.hingeCount) {
+			SKSE::log::info("{:08X} {}: {} hinge node(s) (was {})", a_actor->GetFormID(), a_actor->GetDisplayFullName(), a_st.hingeCount, last);
+			if (last == 0 || a_st.hingeCount <= 4)
+				for (int e = 0; e < 2; ++e)
+					for (auto& n : a_st.nodes[e])
+						SKSE::log::info("  '{}' parent '{}'", n->name.c_str(), n->parent ? n->parent->name.c_str() : "<none>");
+			last = a_st.hingeCount;
 		}
 	}
 
@@ -244,7 +247,7 @@ namespace
 			auto& st = g_states[a_actor->GetFormID()];
 			st.twitchLeft = (std::min)(a_seconds, 60.0f);
 			st.twitchTotal = st.twitchLeft;
-			st.strength = std::clamp(a_strength, 0.0f, 3.0f);
+			st.strength = std::clamp(a_strength, 0.0f, 6.0f);
 			st.gap = 0;
 			st.dirty = true;
 			g_any = true;
@@ -313,7 +316,7 @@ namespace
 
 extern "C" __declspec(dllexport) constinit SKSE::PluginVersionData SKSEPlugin_Version = [] {
 	SKSE::PluginVersionData v;
-	v.PluginVersion({ 1, 0, 0, 0 });
+	v.PluginVersion({ 1, 1, 0, 0 });
 	v.PluginName("ElfEarsSMP");
 	v.AuthorName("Stani83");
 	v.UsesAddressLibrary();
@@ -328,7 +331,7 @@ extern "C" __declspec(dllexport) bool SKSEPlugin_Query(const SKSE::QueryInterfac
 	}
 	a_info->infoVersion = SKSE::PluginInfo::kVersion;
 	a_info->name = "ElfEarsSMP";
-	a_info->version = REL::Version(1, 0, 0, 0).pack();
+	a_info->version = REL::Version(1, 1, 0, 0).pack();
 	return !a_skse->IsEditor();
 }
 
