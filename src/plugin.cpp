@@ -8,6 +8,9 @@
 // it around fixed head-space axes ("up" lifts the tip, "back" swings the tip backwards). FSMP turns the motion of
 // the hinge into springy ear motion with the physics values of the mod's XML.
 //
+// Timing: a worker thread queues one SKSE task per ~15 ms on the main thread while any actor is active. Actor::Update
+// is NOT used: SexLab disables it for scene actors, so the twitch would only play after the scene.
+//
 // Papyrus API (script EESMP_Native, all global native):
 //   Function Twitch(Actor akActor, Float afSeconds, Float afStrength)   ; random up-flicks of the ears
 //   Function StopTwitch(Actor akActor)
@@ -20,6 +23,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <thread>
 #include <cmath>
 #include <mutex>
 #include <random>
@@ -29,7 +34,7 @@
 
 namespace
 {
-	constexpr int kVersion = 2;
+	constexpr int kVersion = 3;
 	constexpr float kPi = 3.14159265f;
 	constexpr float kDeg = kPi / 180.0f;
 
@@ -190,17 +195,13 @@ namespace
 		}
 	}
 
-	void UpdateActor(RE::Actor* a_actor, float a_dt)
+	bool UpdateState(RE::Actor* a_actor, State& st, float a_dt)   // returns true when finished
 	{
-		if (!g_any.load(std::memory_order_relaxed) || !a_actor) return;
-		std::lock_guard lock(g_lock);
-		auto it = g_states.find(a_actor->GetFormID());
-		if (it == g_states.end()) return;
-		State& st = it->second;
-		if (!a_actor->Get3D(false)) return;
+		if (!a_actor->Get3D(false)) {   // not loaded: let the twitch run out, keep a static pose
+			st.twitchLeft -= a_dt;
+			return st.twitchLeft <= 0 && st.poseUp[0] == 0 && st.poseUp[1] == 0 && st.poseBack[0] == 0 && st.poseBack[1] == 0;
+		}
 		if (!NodesValid(a_actor, st)) Search(a_actor, st);
-		if (!std::isfinite(a_dt) || a_dt < 0 || a_dt > 0.25f) a_dt = 0.016f;
-
 		float tw[2];
 		StepTwitch(st, a_dt, tw);
 		const float up[2] = { st.poseUp[0] + tw[0], st.poseUp[1] + tw[1] };
@@ -210,31 +211,42 @@ namespace
 			Apply(st, up, back);
 			st.dirty = !idle;
 		}
-		if (idle) {
-			g_states.erase(it);
-			g_any = !g_states.empty();
-		}
+		return idle;
 	}
 
-	struct PlayerUpdate
-	{
-		static void thunk(RE::PlayerCharacter* a_this, float a_delta)
-		{
-			original(a_this, a_delta);
-			UpdateActor(a_this, a_delta);
-		}
-		static inline REL::Relocation<decltype(thunk)> original;
-	};
+	std::atomic<bool> g_taskPending{ false };
+	std::chrono::steady_clock::time_point g_lastTick{};
 
-	struct CharacterUpdate
+	void Tick()   // main thread (SKSE task)
 	{
-		static void thunk(RE::Character* a_this, float a_delta)
-		{
-			original(a_this, a_delta);
-			UpdateActor(a_this, a_delta);
+		const auto now = std::chrono::steady_clock::now();
+		float dt = std::chrono::duration<float>(now - g_lastTick).count();
+		g_lastTick = now;
+		if (!std::isfinite(dt) || dt < 0 || dt > 0.1f) dt = 0.016f;
+		if (auto* ui = RE::UI::GetSingleton(); ui && ui->GameIsPaused()) dt = 0.0f;
+		std::lock_guard lock(g_lock);
+		for (auto it = g_states.begin(); it != g_states.end();) {
+			auto* actor = RE::TESForm::LookupByID<RE::Actor>(it->first);
+			if (!actor || UpdateState(actor, it->second, dt)) {
+				it = g_states.erase(it);
+			} else {
+				++it;
+			}
 		}
-		static inline REL::Relocation<decltype(thunk)> original;
-	};
+		g_any = !g_states.empty();
+	}
+
+	void Worker()
+	{
+		for (;;) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(15));
+			if (!g_any.load(std::memory_order_relaxed) || g_taskPending.exchange(true)) continue;
+			SKSE::GetTaskInterface()->AddTask([] {
+				Tick();
+				g_taskPending = false;
+			});
+		}
+	}
 
 	namespace Papyrus
 	{
@@ -300,6 +312,10 @@ namespace
 	void OnMessage(SKSE::MessagingInterface::Message* a_msg)
 	{
 		switch (a_msg->type) {
+		case SKSE::MessagingInterface::kDataLoaded:
+			g_lastTick = std::chrono::steady_clock::now();
+			std::thread(Worker).detach();
+			break;
 		case SKSE::MessagingInterface::kNewGame:
 		case SKSE::MessagingInterface::kPreLoadGame:
 			{
@@ -316,7 +332,7 @@ namespace
 
 extern "C" __declspec(dllexport) constinit SKSE::PluginVersionData SKSEPlugin_Version = [] {
 	SKSE::PluginVersionData v;
-	v.PluginVersion({ 1, 1, 0, 0 });
+	v.PluginVersion({ 1, 2, 0, 0 });
 	v.PluginName("ElfEarsSMP");
 	v.AuthorName("Stani83");
 	v.UsesAddressLibrary();
@@ -331,7 +347,7 @@ extern "C" __declspec(dllexport) bool SKSEPlugin_Query(const SKSE::QueryInterfac
 	}
 	a_info->infoVersion = SKSE::PluginInfo::kVersion;
 	a_info->name = "ElfEarsSMP";
-	a_info->version = REL::Version(1, 1, 0, 0).pack();
+	a_info->version = REL::Version(1, 2, 0, 0).pack();
 	return !a_skse->IsEditor();
 }
 
@@ -339,11 +355,6 @@ extern "C" __declspec(dllexport) bool SKSEPlugin_Load(const SKSE::LoadInterface*
 {
 	SKSE::Init(a_skse);
 	SKSE::log::info("ElfEarsSMP {} loaded", kVersion);
-
-	REL::Relocation<std::uintptr_t> pcVtbl{ RE::VTABLE_PlayerCharacter[0] };
-	PlayerUpdate::original = pcVtbl.write_vfunc(0xAD, PlayerUpdate::thunk);
-	REL::Relocation<std::uintptr_t> chVtbl{ RE::VTABLE_Character[0] };
-	CharacterUpdate::original = chVtbl.write_vfunc(0xAD, CharacterUpdate::thunk);
 
 	if (!SKSE::GetPapyrusInterface()->Register(Papyrus::Register)) {
 		SKSE::log::error("Papyrus registration failed");
