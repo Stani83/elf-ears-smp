@@ -13,6 +13,7 @@
 //
 // Papyrus API (script EESMP_Native, all global native):
 //   Function Twitch(Actor akActor, Float afSeconds, Float afStrength)   ; random up-flicks of the ears
+//   Function TwitchEx(Actor akActor, Float afSeconds, Float afStrength, Float afSpeed)  ; speed 2 = twice as fast
 //   Function StopTwitch(Actor akActor)
 //   Function SetEarPose(Actor akActor, Float afUpR, Float afUpL, Float afBackR, Float afBackL)  ; static offset, degrees
 //   Int Function GetHingeCount(Actor akActor)   ; hinge nodes found at the last search (-1 = not searched yet)
@@ -34,7 +35,7 @@
 
 namespace
 {
-	constexpr int kVersion = 3;
+	constexpr int kVersion = 4;
 	constexpr float kPi = 3.14159265f;
 	constexpr float kDeg = kPi / 180.0f;
 
@@ -79,7 +80,7 @@ namespace
 		// static pose (degrees)
 		float poseUp[2] = { 0, 0 }, poseBack[2] = { 0, 0 };
 		// twitch generator
-		float twitchLeft = 0, twitchTotal = 0, strength = 1, gap = 0;
+		float twitchLeft = 0, twitchTotal = 0, strength = 1, speed = 1, gap = 0;
 		bool pulseOn = false;
 		Pulse pulse;
 		// nodes
@@ -156,9 +157,10 @@ namespace
 			a_st.gap -= a_dt;
 			if (a_st.gap <= 0 && a_st.twitchLeft > 0.2f) {
 				Pulse p;
-				p.rise = Rand(0.04f, 0.08f);
-				p.hold = Rand(0.02f, 0.08f);
-				p.fall = Rand(0.10f, 0.18f);
+				const float k = 1.0f / a_st.speed;
+				p.rise = Rand(0.04f, 0.08f) * k;
+				p.hold = Rand(0.02f, 0.08f) * k;
+				p.fall = Rand(0.10f, 0.18f) * k;
 				const float amp = a_st.strength * Rand(3.0f, 7.0f);
 				const float r = Rand(0.0f, 1.0f);   // 70 % both ears, 15 % only right, 15 % only left
 				p.amp[0] = (r < 0.85f) ? amp * Rand(0.85f, 1.15f) : 0.0f;
@@ -174,7 +176,7 @@ namespace
 			a_out[1] = a_st.pulse.amp[1] * env;
 			if (a_st.pulse.t >= a_st.pulse.Total()) {
 				a_st.pulseOn = false;
-				a_st.gap = Rand(0.10f, 0.55f);
+				a_st.gap = Rand(0.10f, 0.55f) / a_st.speed;
 			}
 		}
 	}
@@ -252,18 +254,25 @@ namespace
 	{
 		constexpr auto kScript = "EESMP_Native";
 
-		void Twitch(RE::StaticFunctionTag*, RE::Actor* a_actor, float a_seconds, float a_strength)
+		void TwitchEx(RE::StaticFunctionTag*, RE::Actor* a_actor, float a_seconds, float a_strength, float a_speed)
 		{
 			if (!a_actor || !(a_seconds > 0)) return;
 			std::lock_guard lock(g_lock);
 			auto& st = g_states[a_actor->GetFormID()];
-			st.twitchLeft = (std::min)(a_seconds, 60.0f);
+			const bool running = st.twitchLeft > 0;
+			st.twitchLeft = (std::min)(a_seconds, 120.0f);   // a repeated call only resets the remaining time
 			st.twitchTotal = st.twitchLeft;
 			st.strength = std::clamp(a_strength, 0.0f, 6.0f);
-			st.gap = 0;
+			st.speed = std::clamp(a_speed, 0.25f, 4.0f);
+			if (!running) st.gap = 0;
 			st.dirty = true;
 			g_any = true;
-			SKSE::log::info("Twitch {:08X} {:.1f} s x{:.2f}", a_actor->GetFormID(), a_seconds, a_strength);
+			SKSE::log::info("Twitch {:08X} {:.1f} s x{:.2f} speed {:.2f}", a_actor->GetFormID(), a_seconds, a_strength, a_speed);
+		}
+
+		void Twitch(RE::StaticFunctionTag* a_tag, RE::Actor* a_actor, float a_seconds, float a_strength)
+		{
+			TwitchEx(a_tag, a_actor, a_seconds, a_strength, 1.0f);
 		}
 
 		void StopTwitch(RE::StaticFunctionTag*, RE::Actor* a_actor)
@@ -301,6 +310,7 @@ namespace
 		bool Register(RE::BSScript::IVirtualMachine* a_vm)
 		{
 			a_vm->RegisterFunction("Twitch", kScript, Twitch);
+			a_vm->RegisterFunction("TwitchEx", kScript, TwitchEx);
 			a_vm->RegisterFunction("StopTwitch", kScript, StopTwitch);
 			a_vm->RegisterFunction("SetEarPose", kScript, SetEarPose);
 			a_vm->RegisterFunction("GetHingeCount", kScript, GetHingeCount);
@@ -332,7 +342,7 @@ namespace
 
 extern "C" __declspec(dllexport) constinit SKSE::PluginVersionData SKSEPlugin_Version = [] {
 	SKSE::PluginVersionData v;
-	v.PluginVersion({ 1, 2, 0, 0 });
+	v.PluginVersion({ 1, 3, 0, 0 });
 	v.PluginName("ElfEarsSMP");
 	v.AuthorName("Stani83");
 	v.UsesAddressLibrary();
@@ -347,7 +357,7 @@ extern "C" __declspec(dllexport) bool SKSEPlugin_Query(const SKSE::QueryInterfac
 	}
 	a_info->infoVersion = SKSE::PluginInfo::kVersion;
 	a_info->name = "ElfEarsSMP";
-	a_info->version = REL::Version(1, 2, 0, 0).pack();
+	a_info->version = REL::Version(1, 3, 0, 0).pack();
 	return !a_skse->IsEditor();
 }
 
